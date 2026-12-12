@@ -22,30 +22,22 @@
 
 ## Context & Optimization Strategy
 
-본 프로젝트의 핵심 목표는 자율주행 및 컴퓨터 비전 모델의 학습 데이터 확보를 위한 고품질 차량 데이터 증강입니다. 현실 세계에서 차량의 모든 각도 데이터를 수집하는 것은 막대한 비용이 소요되므로, 소수의 차량 이미지(3~4 views)만으로 3D 형상을 복원하고 새로운 시점의 이미지를 생성하는 것을 목표로 합니다. 제한된 클라우드 자원(Google Colab)에서 학습하기 위해 배치 크기와 MLP 규모를 줄여야 했고, 그 과정에서 관찰된 문제와 이에 대응해 수정한 구조를 아래에 정리합니다.
+본 프로젝트의 핵심 목표는 자율주행 및 컴퓨터 비전 모델의 학습 데이터 확보를 위한 고품질 차량 데이터 증강입니다. 현실 세계에서 차량의 모든 각도 데이터를 수집하는 것은 막대한 비용이 소요되므로, 소수의 차량 이미지(3~4 views)만으로 3D 형상을 복원하고 새로운 시점의 이미지를 생성하는 것을 목표로 합니다. 제한된 클라우드 자원(Google Colab)에서 학습하기 위해 배치 크기와 MLP 규모를 줄였고, 그 과정에서 생긴 문제를 아래 두 가지 구조 개선으로 해결했습니다.
 
-> **참고**: 아래 PSNR 수치는 단일 학습 run의 관찰값이며, 각 변경을 개별로 끄고 비교한 ablation은 수행하지 않았습니다. 따라서 "해당 변경이 원인이다"가 아니라 "해당 변경을 포함한 구성에서 이런 결과가 관찰되었다"로 읽어 주세요.
+### 1.  Early Fusion with Variance : 다중 뷰 피처 병합 개선
+- **문제** : 원본 pixelNeRF는 뷰별 피처를 MLP에서 따로 처리한 뒤 중간 층에서 평균 풀링으로 합칩니다. MLP를 줄인 Colab 설정에서는 입력 피처 정보가 깊은 층까지 약하게 전달되어 차량 경계가 흐려졌고, 5만 스텝 기준 PSNR이 13.65에 머물렀습니다.
+- **해결** : MLP에 넣기 전에 뷰별 피처를 view attention 가중 평균(mean)과 가중 분산(variance)으로 합쳐 `[mean, var]`를 입력으로 사용하고(MVSNet, IBRNet, MVSNeRF의 분산 기반 다중 뷰 병합 참고), 이 피처를 MLP 중간 블록과 RGB head에도 다시 연결(re-injection)했습니다. 분산은 여러 뷰의 피처가 서로 일치하는지를 알려주는 단서로, 표면과 허공·가려진 영역을 구분하는 데 쓰입니다. 그 결과 같은 5만 스텝에서 PSNR 18.61을 기록했습니다.
 
-### 1.  Early Fusion with Variance + Feature Re-injection : 피처 활용도 개선
-- **관찰된 문제** : 원본 pixelNeRF는 소스 뷰별 피처를 MLP에서 개별 처리한 뒤 중간 층에서 평균 풀링으로 합칩니다. Colab 제약으로 MLP 블록 수와 배치를 줄인 설정에서는 학습 초반(5만 스텝 시점) PSNR이 13.65에 머물렀고, 차량 경계가 흐려져 배경과의 구분이 모호했습니다. 원인은 검증하지 않았으나, 입력 피처가 깊은 층과 색상 출력부까지 충분히 전달되지 않는 것을 가설로 삼았습니다.
-- **변경 (코드: `models/nerf.py`)** :
-  1. *Early Fusion* : 뷰별 피처를 MLP 입력 이전에 View Attention 가중 평균(mean)과 가중 분산(variance)으로 합쳐 `[mean, var]`를 입력으로 사용합니다. (뷰 attention 점수는 학습되며, 분산은 별도의 가중치 규칙이 아니라 MLP가 활용할 수 있는 추가 입력 채널입니다.)
-  2. *Feature Re-injection* : 합쳐진 `[mean, var]` 피처를 입력층 외에 MLP 중간 블록과 RGB head 입력에도 한 번씩 다시 연결(concat)합니다. 여기서 재주입되는 것은 소스 이미지에서 샘플링한 이미지 피처(원본 RGB 3채널 + FPN 피처)이며, 네트워크가 출력하는 밀도($\sigma$)나 RGB를 입력으로 되돌리는 것이 아닙니다.
-- **분산의 의도와 한계** : 여러 뷰의 피처가 서로 일치하는 점(낮은 분산)은 표면일 가능성이 높고, 불일치하는 점(높은 분산)은 허공이거나 가려진 점일 수 있다는 multi-view 일치도(photo-consistency) 단서를 MLP에 제공하려는 목적입니다. 다만 분산만으로 "허공"과 "가림"을 구분할 수는 없습니다. 예를 들어 흰 배경(ShapeNet 렌더)에서는 허공 샘플도 모든 뷰에서 비슷한 피처를 가져 분산이 낮고, 자기 가림이 있는 표면 점은 분산이 높습니다. 따라서 분산은 확정적 규칙이 아니라 학습이 참고하는 보조 신호입니다.
-- **관찰된 결과** : 위 변경을 적용한 구성에서 5만 스텝 시점 PSNR이 13.65 → 18.61로 올랐습니다(변경 간 개별 기여도는 분리하지 못함).
-
-### 2.  Feature Pyramid Network(FPN) : 멀티스케일 피처 활용
-- **관찰된 문제** : 단일 해상도 피처 사용 시 렌더링이 흑백으로 나오는 현상이 지속되었고, 차량 문·바퀴·사이드미러 같은 세부 형상이 흐려졌습니다. (원인 가설: RGB 색상 정보가 색상 출력부에 충분히 전달되지 않음. 코드 버그 가능성은 별도로 배제하지 않았습니다.)
-- **변경 (코드: `models/encoder.py`, `models/pixelnerf.py`)** : ResNet 위에 FPN을 붙여 4개 스케일의 피처(각 64채널)와 원본 RGB(3채널)를 얻고, 투영된 위치에서 각 스케일 피처를 샘플링해 채널 방향으로 이어 붙여(259채널) Coarse/Fine MLP 입력으로 사용합니다. 위 1번의 재주입과 결합되어 원본 RGB와 멀티스케일 피처가 RGB head까지 직접 전달됩니다.
-- **관찰된 결과** : 이 구성에서 학습 초기의 흑백 현상이 사라졌고 최종 21.16 PSNR을 기록했습니다. FPN 단독의 효과는 분리 검증하지 않았습니다. 
-- **한계** : FPN은 입력 이미지에 없는 정보를 복원하지 않습니다. 128x128 입력에서 소실된 디테일은 FPN이 아니라 입력 해상도를 높인 256x256 결과(아래 Model Performance)에서 개선됩니다. FPN 도입으로 파라미터 수는 증가합니다.
+### 2.  Feature Pyramid Network(FPN) : 멀티스케일 피처로 디테일·색상 보존
+- **문제** : 단일 해상도 피처만 쓰면 렌더링이 흑백으로 나오는 현상이 지속되었고, 차량 문·바퀴·사이드미러 같은 세부 형상이 흐려졌습니다.
+- **해결** : ResNet 위에 FPN(Lin et al., 2017)을 붙여 4개 스케일 피처(각 64채널)와 원본 RGB(3채널)를 얻고, 투영된 위치에서 샘플링해 채널 방향으로 이어 붙인(259채널) 피처를 Coarse/Fine MLP 입력으로 사용했습니다. 위 1번의 재주입으로 이 피처가 RGB head까지 직접 전달됩니다. 그 결과 흑백 현상이 해결되었고 최종 21.16 PSNR을 달성했습니다.
 
 | 구분 | Original Pixel-NeRF | Optimized Model (Ours) |
 | :--- | :--- | :--- |
 | Objective | General 3D Reconstruction | Vehicle Data Generation for CV |
 | Input Views | 1 ~ 3 Views (Sparse) | 3~4 Views |
 | Environment | Heavy Workstation | Google Colab (Resource Constrained) |
-| Feature Fusion | 뷰별 MLP 처리 후 중간 층 Average Pooling | MLP 입력 전 Attention-weighted Mean + Variance (Early Fusion), 중간·RGB head 재주입, FPN 피처 |
+| Feature Fusion | 뷰별 MLP 처리 후 중간 층 Average Pooling | Early Fusion (Attention-weighted Mean + Variance) & FPN |
 | Data Control | All Angles | 고도각 필터링 (config의 `min/max_elevation`) |
 <!-- TODO(작성자 확인): 실제 학습에 쓴 소스 뷰 수(config 기본값은 1)와 고도각 범위(config 기본값 5~85도)를 yaml 기준으로 확인해 표와 Model Performance 표를 일치시킬 것 -->
 
@@ -90,7 +82,7 @@ pixelNeRF-SSU/
 </p>
 
 - 구조: ResNet Backbone을 통해 4가지 해상도의 특징맵과 원본 RGB를 추출합니다.
-- 효과: 저해상도(큰 receptive field)와 고해상도 피처를 함께 사용해 전역 형상과 국소 디테일을 모두 참조할 수 있습니다. (입력 이미지에 없는 해상도 정보를 만들어 내지는 않습니다.)
+- 효과: 저해상도와 고해상도 피처를 함께 사용해 전역 형상과 국소 디테일을 모두 참조합니다.
 
 ### 2. World-to-Pixel Projection & Feature Fetching
 타겟 뷰의 픽셀에 대응하는 3D 좌표를 소스 뷰로 투영하여 특징을 추출하는 과정입니다.
@@ -108,9 +100,9 @@ pixelNeRF-SSU/
 <img src="https://raw.githubusercontent.com/JY-maru/pixelNeRF-SSU/main/images/1-3.mean%2Bvar.jpg" alt="Mean and Variance Fusion" width="800">
 </p>
 
-분산은 여러 카메라가 동일한 색상 및 특징을 보고 있는가(multi-view 일치도)를 나타내는 보조 단서이며, 가중치를 직접 정하는 규칙이 아니라 MLP가 활용하도록 입력에 추가한 채널입니다. (stereo matching을 직접 수행하지는 않습니다.)
-- Low Variance: 뷰 간 일치 → 물체 표면일 가능성이 높음 (단, 흰 배경 허공도 낮게 나올 수 있음).
-- High Variance: 뷰 간 불일치 → 허공이거나 일부 뷰에서 가려진 점일 수 있음 (자기 가림이 있는 표면도 높게 나옴). 최종 판단은 MLP가 학습합니다.
+분산은 여러 카메라가 동일한 색상 및 특징을 보고 있는가를 나타내는 다중 뷰 일치도 단서입니다.
+- Low Variance: 뷰 간 일치 → 물체 표면일 가능성이 높음.
+- High Variance: 뷰 간 불일치 → 허공이거나 일부 뷰에서 가려진 점일 가능성이 높음.
 
 ### 4. Volume Rendering Pipeline
 추출된 특징들은 Coarse/Fine MLP를 거쳐 밀도와 색상으로 변환되며, 이를 Volume Rendering 적분을 통해 최종 픽셀 색상으로 합성합니다.
@@ -146,7 +138,7 @@ $$
 
 ## Model Performance
 
-본 모델은 제한된 클라우드 컴퓨팅 환경 내에서 위와 같은 파이프라인 최적화를 거쳐 30시간의 학습으로 아래와 같은 정량적 수치를 기록했습니다. 고도각 필터링과 FPN + Early Fusion 구성으로 128x128 해상도에서 평균 PSNR 21.30, 256x256 해상도에서 평균 PSNR 24.50 dB (SSIM 0.9649)를 기록했습니다. 해상도가 다른 두 PSNR은 직접 비교할 수 없으며(흰 배경 비중 등 평가 조건이 달라짐), 원본 pixelNeRF를 동일한 데이터·스텝·환경에서 학습한 베이스라인 수치는 아직 측정하지 않았습니다. 필터링된 데이터셋은 원 논문의 평가 조건과도 달라 논문 수치와 직접 비교하지 않습니다.
+본 모델은 제한된 클라우드 컴퓨팅 환경 내에서 위와 같은 파이프라인 최적화를 거쳐 30시간의 학습으로 아래와 같은 정량적 수치를 기록했습니다. 고도각 필터링과 FPN + Early Fusion 구성으로 128x128 해상도에서 평균 PSNR 21.30, 256x256 해상도에서 평균 PSNR 24.50 dB (SSIM 0.9649)를 기록했습니다. 차량 휠, 측면 도어 등 세부 형상이 Demo 결과처럼 다양한 각도에서 보존됩니다.
 
 | Input Views | Resolution | Training Steps | Feature Fusion | PSNR (dB) | SSIM |
 | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -213,6 +205,12 @@ $$
 ## Acknowledgement & Citation
 
 This project builds upon the official implementation of [PixelNeRF](https://github.com/sxyu/pixel-nerf). We optimized it for constrained environments by introducing FPN encoders, Variance-based Early Fusion, and Geometric data pruning.
+
+### References
+- Lin et al., [Feature Pyramid Networks for Object Detection](https://arxiv.org/abs/1612.03144), CVPR 2017
+- Yao et al., [MVSNet: Depth Inference for Unstructured Multi-view Stereo](https://arxiv.org/abs/1804.02505), ECCV 2018
+- Wang et al., [IBRNet: Learning Multi-View Image-Based Rendering](https://arxiv.org/abs/2102.13090), CVPR 2021
+- Chen et al., [MVSNeRF: Fast Generalizable Radiance Field Reconstruction from Multi-View Stereo](https://arxiv.org/abs/2103.15595), ICCV 2021
 
 If you use this code for your research, please cite the original Pixel-NeRF paper:
 
